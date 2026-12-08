@@ -119,6 +119,25 @@ public:
     friend class nixlLibfabricEngine;
 };
 
+/** Outcome of one posted WRITE with a notification. Shared by its handle and its requests'
+ *  completion callbacks: whichever resolves the last request queues the transfer-error message
+ *  if a request failed, so the target is told even if nobody calls checkXfer() again, and even
+ *  if the handle has been released by then. */
+struct nixlLibfabricXferOutcome {
+    const std::string remote_agent;
+    const uint16_t xfer_id;
+    std::atomic<size_t> unresolved; // Requests not yet resolved; starts at postXfer's estimate
+    std::atomic<size_t> successful; // Requests that completed without an error
+    std::atomic<bool> failed; // A request completed with an error
+
+    nixlLibfabricXferOutcome(const std::string &agent, uint16_t id, size_t estimated_requests)
+        : remote_agent(agent),
+          xfer_id(id),
+          unresolved(estimated_requests),
+          successful(0),
+          failed(false) {}
+};
+
 /** Request handle for multi-rail transfer operations */
 class nixlLibfabricBackendH : public nixlBackendReqH {
 private:
@@ -126,7 +145,6 @@ private:
     std::atomic<size_t> submitted_requests_; // Total number of submitted requests
     std::atomic<nixl_status_t> error_status_; // Error status from CQ failures
     std::atomic<size_t> successful_requests_; // Requests that completed without an error
-    std::atomic<bool> xfer_error_sent_; // Target already told about the failure
 
 public:
     uint16_t post_xfer_id;
@@ -136,6 +154,9 @@ public:
     uint32_t total_notif_msg_len; // Total length of notification message across all fragments
 
     std::vector<BinaryNotification> binary_notifs; // Vector of BinaryNotification for fragmentation
+
+    // Set by postXfer() for a WRITE with a notification, null otherwise
+    std::shared_ptr<nixlLibfabricXferOutcome> xfer_outcome;
 
     nixlLibfabricBackendH(nixl_xfer_op_t op, const std::string &remote_agent);
     ~nixlLibfabricBackendH();
@@ -176,13 +197,6 @@ public:
     nixl_status_t
     get_error_status() const;
 
-    /** Claim the right to send the transfer-error message to the target.
-     * @return true for the first caller of each post only, so the message is sent at most once
-     *         per post however many times checkXfer is polled. init_request_tracking() resets
-     *         the claim when the handle is posted again. There is deliberately no way to give
-     *         the claim back within a post: delivery is best effort. */
-    bool
-    claim_xfer_error_send();
 };
 
 class nixlLibfabricEngine : public nixlBackendEngine {
@@ -311,11 +325,28 @@ private:
     void
     handleXferError(uint16_t notif_xfer_id, uint32_t sender_peer_idx, uint32_t final_completions);
 
-    // Tell the target once that this transfer failed, so it stops waiting for writes that never
-    // went out. Called only from checkXfer: an asynchronous post failure must not turn postXfer
-    // into an error.
+    // Transfer-error messages waiting to be sent, queued when a failed transfer's last request
+    // resolves. They are sent from postXfer(), checkXfer() and getNotifs() rather than from the
+    // completion callback, which runs inside a rail's CQ processing.
+    struct QueuedXferError {
+        std::string remote_agent;
+        uint16_t xfer_id;
+        uint32_t final_completions;
+    };
+
+    mutable std::mutex xfer_error_queue_mutex_;
+    mutable std::vector<QueuedXferError> xfer_error_queue_;
+
+    // Mark count requests of outcome as resolved. The caller that resolves the last one queues
+    // the transfer-error message if any request failed. An asynchronous post failure does not
+    // turn postXfer() into an error; checkXfer() reports it to the caller.
     void
-    notifXferFailure(nixlLibfabricBackendH *backend_handle, nixl_status_t error_status) const;
+    resolveXferRequests(const std::shared_ptr<nixlLibfabricXferOutcome> &outcome,
+                        size_t count) const;
+
+    // Send every queued transfer-error message
+    void
+    sendQueuedXferErrors() const;
 
     // Private function to fragment notification messages to binary notifications
     void

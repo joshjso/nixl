@@ -394,7 +394,6 @@ nixlLibfabricBackendH::nixlLibfabricBackendH(nixl_xfer_op_t op, const std::strin
       submitted_requests_(0),
       error_status_(NIXL_SUCCESS),
       successful_requests_(0),
-      xfer_error_sent_(false),
       operation_(op),
       remote_agent_(remote_agent),
       total_notif_msg_len(0) {
@@ -417,7 +416,6 @@ nixlLibfabricBackendH::init_request_tracking(size_t num_requests) {
     completed_requests_.store(0);
     successful_requests_.store(0);
     error_status_.store(NIXL_SUCCESS);
-    xfer_error_sent_.store(false);
     NIXL_DEBUG << "Initialized request tracking for " << num_requests << " requests";
 }
 
@@ -464,11 +462,6 @@ nixlLibfabricBackendH::adjust_total_submitted_requests(size_t actual_count) {
 nixl_status_t
 nixlLibfabricBackendH::get_error_status() const {
     return error_status_.load(std::memory_order_acquire);
-}
-
-bool
-nixlLibfabricBackendH::claim_xfer_error_send() {
-    return !xfer_error_sent_.exchange(true);
 }
 
 bool
@@ -1426,7 +1419,17 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
             remote_md->remote_selected_endpoints_,
             conn->rail_remote_addr_list_,
             backend_handle->post_xfer_id,
-            [backend_handle](nixl_status_t status) {
+            [this, backend_handle, outcome = backend_handle->xfer_outcome](nixl_status_t status) {
+                // Before complete_request(): once the last request completes, the owner may
+                // release the handle.
+                if (outcome) {
+                    if (status == NIXL_SUCCESS) {
+                        outcome->successful.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        outcome->failed.store(true, std::memory_order_relaxed);
+                    }
+                    resolveXferRequests(outcome, 1);
+                }
                 backend_handle->complete_request(status);
             }, // Completion callback
             desc_submitted_count,
@@ -1516,6 +1519,15 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
     // Set initial submit request count to maximum possible requests for this xfer.
     size_t max_possible_requests = desc_count * rail_manager_.getNumRails();
     backend_handle->init_request_tracking(max_possible_requests);
+
+    // A failed WRITE with a notification must tell the target, the local agent included, how
+    // many of its writes arrived. A repost gets a new outcome; callbacks of the previous post keep
+    // theirs.
+    backend_handle->xfer_outcome.reset();
+    if (backend_handle->has_notif && operation == NIXL_WRITE) {
+        backend_handle->xfer_outcome = std::make_shared<nixlLibfabricXferOutcome>(
+            remote_agent, backend_handle->post_xfer_id, max_possible_requests);
+    }
 
     size_t total_submitted = 0;
 
@@ -1642,6 +1654,9 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
     // Adjust to actual request count after all submissions complete. Same-agent transfers post
     // real rail writes too, so they are tracked like any other transfer.
     backend_handle->adjust_total_submitted_requests(total_submitted);
+    if (backend_handle->xfer_outcome && max_possible_requests > total_submitted) {
+        resolveXferRequests(backend_handle->xfer_outcome, max_possible_requests - total_submitted);
+    }
 
     // Send notification immediately after successful request submission
     if (backend_handle->has_notif && backend_handle->operation_ == nixl_xfer_op_t::NIXL_WRITE) {
@@ -1664,16 +1679,18 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
             nixlLibfabricRailManager::ProgressCudaDevice::SetAndRestore);
         if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
             NIXL_ERROR << "Failed to progress rails in postXfer";
+            sendQueuedXferErrors();
             return progress_status;
         }
     }
+    sendQueuedXferErrors();
 
     // For very small transfers we can check for local completions immediately.
     if (backend_handle->is_completed()) {
         // A request may already have completed with a CQ error. The failure is not reported
         // here, because postXfer only promises the batch was accepted and an asynchronous
-        // failure must not turn the submit call into an error. Leave it to the caller's next
-        // checkXfer, which reports the error and tells the target.
+        // failure must not turn the submit call into an error. The caller's next checkXfer
+        // reports it; the target is told through the transfer's outcome (resolveXferRequests()).
         if (backend_handle->get_error_status() != NIXL_SUCCESS) {
             return NIXL_IN_PROG;
         }
@@ -1703,9 +1720,12 @@ nixlLibfabricEngine::checkXfer(nixlBackendReqH *handle) const {
             nixlLibfabricRailManager::ProgressCudaDevice::SetAndRestore);
         if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
             NIXL_ERROR << "Failed to progress rails in checkXfer";
+            sendQueuedXferErrors();
             return progress_status;
         }
     }
+    // Includes this transfer's transfer-error message once its last request has resolved
+    sendQueuedXferErrors();
 
     // Then check for completions after processing any pending completions
     if (backend_handle->is_completed()) {
@@ -1713,7 +1733,6 @@ nixlLibfabricEngine::checkXfer(nixlBackendReqH *handle) const {
         nixl_status_t err = backend_handle->get_error_status();
         if (err != NIXL_SUCCESS) {
             NIXL_ERROR << "Transfer completed with CQ error status " << err;
-            notifXferFailure(backend_handle, err);
             return err;
         }
 
@@ -1994,34 +2013,39 @@ nixlLibfabricEngine::notifXferErrorPriv(const std::string &remote_agent,
 }
 
 void
-nixlLibfabricEngine::notifXferFailure(nixlLibfabricBackendH *backend_handle,
-                                      nixl_status_t error_status) const {
-    // Same-agent WRITEs are included: their notification carries the real submitted count over
-    // the self-connection, so a failed write must lower that count on this agent too.
-    if (!backend_handle->has_notif || backend_handle->operation_ != nixl_xfer_op_t::NIXL_WRITE) {
-        return;
-    }
-
-    if (!backend_handle->claim_xfer_error_send()) {
+nixlLibfabricEngine::resolveXferRequests(const std::shared_ptr<nixlLibfabricXferOutcome> &outcome,
+                                         size_t count) const {
+    // acq_rel: whoever resolves the last request sees every other request's outcome
+    if (outcome->unresolved.fetch_sub(count, std::memory_order_acq_rel) != count ||
+        !outcome->failed.load(std::memory_order_relaxed)) {
         return;
     }
 
     const uint32_t final_completions =
-        static_cast<uint32_t>(backend_handle->get_successful_requests_count());
-
-    NIXL_ERROR << "Transfer XFER_ID=" << backend_handle->post_xfer_id << " to "
-               << backend_handle->remote_agent_ << " failed with status " << error_status
-               << " after " << final_completions << " of "
-               << backend_handle->get_submitted_requests_count()
+        static_cast<uint32_t>(outcome->successful.load(std::memory_order_relaxed));
+    NIXL_ERROR << "Transfer XFER_ID=" << outcome->xfer_id << " to " << outcome->remote_agent
+               << " failed after " << final_completions
                << " writes completed; notifying target so it does not wait for the rest";
 
-    nixl_status_t status = notifXferErrorPriv(
-        backend_handle->remote_agent_, backend_handle->post_xfer_id, final_completions);
-    if (status != NIXL_SUCCESS) {
-        NIXL_ERROR << "Could not notify " << backend_handle->remote_agent_
-                   << " of the transfer error for XFER_ID=" << backend_handle->post_xfer_id
-                   << " (status " << status
-                   << "); that agent will keep waiting for writes that never arrive";
+    std::lock_guard<std::mutex> lock(xfer_error_queue_mutex_);
+    xfer_error_queue_.push_back({outcome->remote_agent, outcome->xfer_id, final_completions});
+}
+
+void
+nixlLibfabricEngine::sendQueuedXferErrors() const {
+    std::vector<QueuedXferError> queued;
+    {
+        std::lock_guard<std::mutex> lock(xfer_error_queue_mutex_);
+        queued.swap(xfer_error_queue_);
+    }
+    for (const auto &error : queued) {
+        nixl_status_t status =
+            notifXferErrorPriv(error.remote_agent, error.xfer_id, error.final_completions);
+        if (status != NIXL_SUCCESS) {
+            NIXL_ERROR << "Could not notify " << error.remote_agent
+                       << " of the transfer error for XFER_ID=" << error.xfer_id << " (status "
+                       << status << "); that agent will keep waiting for writes that never arrive";
+        }
     }
 }
 
@@ -2045,9 +2069,11 @@ nixlLibfabricEngine::getNotifs(notif_list_t &notif_list) {
             nixlLibfabricRailManager::ProgressCudaDevice::SetAndRestore);
         if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
             NIXL_ERROR << "Failed to progress rails in getNotifs";
+            sendQueuedXferErrors();
             return progress_status;
         }
     }
+    sendQueuedXferErrors();
 
     // Then check for available notifications after processing completions
     // Thread-safe access to internal notification list
